@@ -103,6 +103,11 @@ STAGES = [
      [("needs discussion", BAD), ("fix first", BAD), ("ship", OK)], None),
 ]
 OPTIONAL = {"build", "analy"}
+KEY = ((OK, "passed"), (NOTES, "passed, with notes"), (BAD, "problem"), (STALE, "out of date"),
+       (ODD, "unclear"), (TODO, "not yet"), (SKIP, "optional, not run"))
+COLUMNS = (("extr", "extract"), ("verif", "verify"), ("revw", "code review"),
+           ("t-rev", "test review"), ("build", "build, compare"), ("analy", "analyse"),
+           ("s-rev", "summary review"))
 
 
 # ---------- small helpers ----------
@@ -606,6 +611,23 @@ def wrap(items, width):
     return lines
 
 
+def key_rows(width):
+    """What the marks and the short column names mean, as rows of parts."""
+    pairs = [(*MARK[state], label) for state, label in KEY]
+    names = [(short, rgb(SOFT), label) for short, label in COLUMNS]
+    rows = []
+    for group in (pairs, names):
+        used = width
+        for mark, code, label in group:
+            size = cells(f"{mark} {label}")
+            if used + 3 + size > width:
+                rows.append([])
+                used = -3
+            rows[-1] += ["   " if used >= 0 else "", (mark, code), (" " + label, rgb(FAINT))]
+            used += 3 + size
+    return rows
+
+
 def ridge(width):
     """Two rows of dunes, top row first."""
     high = [round(7.5 + 4.5 * math.sin(x / 11) + 3 * math.sin(x / 5.3 + 1)) for x in range(width)]
@@ -692,6 +714,8 @@ def phone(page, cfg, git, agents, runs, handed):
             long(p["next"])
     page.add("")
     long("Marks, left to right: " + ", ".join(s[0] for s in STAGES), rgb(FAINT))
+    for row in key_rows(page.width - 2):
+        page.add("  ", *row)
     return page.lines
 
 
@@ -837,7 +861,10 @@ def build(cfg, git, peaks, width, colour, tracker=None, wait=False):
                      (f"   agent {', '.join(live)}" if live else "", rgb(YELLOW))])
         if r["track"]:
             rows.append([("  tracker: " + track_text(r["track"]), rgb(FAINT))])
-    page.card(page.icon("runs") + "ART-TO-PHLEX RUNS", rows, MAUVE)
+    if runs:
+        rows += [[], *key_rows(width - 4)]
+    page.card(page.icon("runs") + "ART-TO-PHLEX RUNS", rows, MAUVE,
+              "verdicts are the agents' own" if runs else "")
     page.add("")
 
     if handed:
@@ -885,12 +912,6 @@ def build(cfg, git, peaks, width, colour, tracker=None, wait=False):
     if stray:
         rows.append([(f"{len(stray)} agent(s) outside every listed project", rgb(YELLOW))])
     page.card(page.icon("projects") + "PROJECTS", rows, PEACH)
-
-    page.add(*[x for state, label in ((OK, "good"), (NOTES, "notes"), (BAD, "problem"),
-                                      (STALE, "out of date"), (ODD, "unclear"), (TODO, "not yet"),
-                                      (SKIP, "optional"))
-               for x in (("  " + MARK[state][0], MARK[state][1]), (" " + label, rgb(FAINT)))],
-             ("   Verdicts are the agents' own.", rgb(FAINT)))
     return page.lines, known
 
 

@@ -202,6 +202,16 @@ class Helpers(unittest.TestCase):
             self.assertTrue(edges)
             self.assertEqual({board.cells(line) for line in edges}, {100}, icons)
 
+    def test_key_explains_every_mark_and_fits(self):
+        self.assertEqual({state for state, _ in board.KEY}, set(board.MARK))
+        self.assertLessEqual({c for c, _ in board.COLUMNS}, {s[0] for s in board.STAGES})
+        for width in (36, 66, 134):
+            rows = ["".join(p[0] if isinstance(p, tuple) else p for p in row)
+                    for row in board.key_rows(width)]
+            self.assertLessEqual(max(map(board.cells, rows)), width)
+            for _, label in board.KEY + board.COLUMNS:
+                self.assertIn(label, "\n".join(rows))
+
     def test_memory_counts_descendants_once(self):
         table = {1: (10, "bash"), 2: (20, "claude"), 3: (50, "cc1plus"), 4: (99, "other")}
         self.assertEqual(board.tree_memory(1, table, {1: [2], 2: [3], 3: [1]}), (80, "cc1plus"))

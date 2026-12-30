@@ -111,6 +111,8 @@ comes from `ps` and does not need it.
 | ? | the report has no verdict the board recognises; read it |
 | · / - | not written yet / optional and not run |
 
+A short key to the marks and column names is under the runs on the board itself.
+
 `r2` after a mark means the second verification round. After two failed rounds the board says
 the decision is yours, as the kit does.
 
