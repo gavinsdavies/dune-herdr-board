@@ -1,0 +1,8 @@
+# Settings for the linter only: the board is a script, not an installable package.
+[tool.ruff]
+line-length = 110
+target-version = "py38"
+
+[tool.ruff.lint]
+# errors, likely bugs and wasteful comprehensions; no style or complexity limits
+select = ["E", "F", "W", "B", "C4"]

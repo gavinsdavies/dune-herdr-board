@@ -1,0 +1,17 @@
+id = "dune.board"
+name = "DUNE board"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Agents, art-to-Phlex runs and other projects on one read-only page"
+platforms = ["linux", "macos"]
+
+[[panes]]
+id = "board"
+title = "🐫 DUNE board"
+placement = "tab"
+command = ["python3", "board.py"]
+
+[[actions]]
+id = "open"
+title = "Open the DUNE board"
+command = ["python3", "board.py", "--open"]
