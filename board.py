@@ -6,10 +6,11 @@
   board.py --open       open the page in a new herdr tab (what the plugin action runs)
   --config FILE         use FILE instead of the plugin's projects.ini
 
-The board only reads: herdr's agent list, `ps`, `git` (without taking locks) and the report
-files that art-to-phlex-agents writes, and a GitHub project (`gh project item-list`) if
-projects.ini names one. It never changes a repository or a report. The only
-file it makes is its own projects.ini, the first time. Standard library only, Python 3.8+.
+The board only reads: herdr's agent list, `ps`, Claude's session files, `git` (without
+taking locks), the report files that art-to-phlex-agents writes, and a GitHub project
+(`gh project item-list`) if projects.ini names one. It never changes a repository or a
+report. The only file it makes is its own projects.ini, the first time. Standard library
+only, Python 3.8+.
 """
 
 import argparse
@@ -57,9 +58,13 @@ MARK = {OK: ("✓", rgb(GREEN)), NOTES: ("!", rgb(YELLOW)), BAD: ("✗", rgb(RED
         STALE: ("~", rgb(PEACH)), TODO: ("·", rgb(FAINT)), SKIP: ("-", rgb(FAINT)),
         ODD: ("?", rgb(MAUVE))}
 AGENT_COLOUR = {"blocked": rgb(RED, True), "working": rgb(YELLOW), "done": rgb(GREEN, True),
-                "idle": rgb(BLUE)}
+                "idle": rgb(BLUE), "needs you": rgb(RED, True), "review": rgb(GREEN, True),
+                "job running": rgb(BLUE), "queued": rgb(MAUVE)}
 AGENT_PILL = {"blocked": ("◆", RED), "working": ("▶", YELLOW), "done": ("✓", GREEN),
-              "idle": ("○", BLUE)}
+              "idle": ("○", BLUE), "needs you": ("◆", RED), "review": ("✓", GREEN),
+              "job running": ("▷", BLUE), "queued": ("…", MAUVE)}
+STATE_ORDER = ("needs you", "review", "done", "working", "job running", "queued", "idle")
+ACTIVE = {"working", "job running", "queued"}
 
 # Icons sit beside words and never replace them. Use only emoji that are one character and
 # always two cells wide: those that need U+FE0F (such as the desert) break the card edges.
@@ -67,6 +72,7 @@ EMOJI = {
     "agents": "🤖", "runs": "🚀", "handed": "🏁", "projects": "🔭", "board": "🐫",
     "empty": "🌵", "waiting": "🔔", "clear": "🌴", "day": "🌞", "night": "🌙", "memory": "🧠",
     "blocked": "✋", "working": "🔨", "done": "✅", "idle": "💤", "unknown": "❔",
+    "needs you": "✋", "review": "👀", "job running": "🏃", "queued": "⏳",
     "you": "👉", "agent": "🤖",
     "in review": "👀", "pr open": "📬", "merged": "🎉", "parked": "🧊",
     "art compare identical": "🎯", "unit tests pass": "🧪",
@@ -226,6 +232,8 @@ def load_config(path):
     icons = ini.get("board", "icons", fallback="all").strip().lower()
     return {"icons": icons if icons in ("all", "emoji", "plain") else "all",
             "tracker": tracker.groups() if tracker else None, "hide": hide,
+            "queue": expand(ini.get("board", "queue", fallback="")) if
+            ini.get("board", "queue", fallback="").strip() else None,
             "notes": notes, "projects": projects, "refresh": number("refresh", 5.0),
             "warn": number("mem_warn_gb", 8.0), "error": error}
 
@@ -348,11 +356,146 @@ def tree_memory(root, table, children):
     return total, max(by_name, key=by_name.get) if by_name else ""
 
 
+def descendants(root, children):
+    """A process and everything under it, nearest first."""
+    todo, seen = [root], []
+    while todo:
+        pid = todo.pop(0)
+        if pid not in seen:
+            seen.append(pid)
+            todo += children.get(pid, [])
+    return seen
+
+
+def claude_session(pids):
+    """What Claude Code says about the first of these processes that is one of its sessions.
+
+    status is busy (Claude or a subagent is working), shell (only a background command is
+    running), waiting (a prompt is open) or idle. herdr calls both shell and idle "idle"."""
+    roots = {os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"),
+             *glob.glob(os.path.expanduser("~/.claude*"))}
+    for pid in pids:
+        for root in roots:
+            try:
+                with open(os.path.join(root, "sessions", f"{pid}.json"), encoding="utf-8") as f:
+                    found = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(found, dict):
+                return found
+    return {}
+
+
+def seconds(etime):
+    """ps elapsed time, [[dd-]hh:]mm:ss, in seconds."""
+    days, _, clock = etime.rpartition("-")
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part)
+    return total + 86400 * int(days or 0)
+
+
+KIT_JOB = re.compile(r"/build_and_compare\.sh((?:\s+\S+)+)$")
+BUILDERS = {"cc1plus": "compiling", "ninja": "building", "make": "building", "lar": "lar job"}
+
+
+def read_jobs(pids, started):
+    """The kit's build and compare steps among these processes, as (seconds, text), newest
+    first. Outside the kit, a compiler or lar is named instead."""
+    steps, other = {}, []
+    for pid in pids:
+        elapsed, args = started.get(pid, (0, ""))
+        found = KIT_JOB.search(args)
+        if found and re.match(r"\S*(ba|z)?sh\s+/", args) and " -c " not in args:
+            words = found[1].split()
+            step = "in" if "--in-container" in words else "out"
+            words = [w for i, w in enumerate(words)
+                     if w not in ("--in-container", "-C") and (not i or words[i - 1] != "-C")]
+            steps.setdefault(step, []).append((elapsed, clean(" ".join(words[:3]))))
+        name = os.path.basename(args.split(None, 1)[0]) if args else ""
+        if name in BUILDERS:
+            other.append((elapsed, BUILDERS[name]))
+    return sorted(steps.get("in") or steps.get("out") or other)
+
+
+def read_queue(path):
+    """Steps waiting for memory, {module: [time it started to wait]}, from files named
+    wait.<class>.<rank>.<unix time>.<Module>.<number>, which exist only while a step waits."""
+    found = {}
+    for f in glob.glob(os.path.join(glob.escape(path), "wait.*")) if path else []:
+        parts = os.path.basename(f).split(".")
+        if len(parts) == 6 and parts[3].isdigit():
+            found.setdefault(parts[4], []).append(int(parts[3]))
+    return found
+
+
+def read_started():
+    """{pid: (seconds running, command line)} of every process."""
+    started = {}
+    for line in (run(["ps", "-axww", "-o", "pid=,etime=,args="]) or "").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            try:
+                started[int(parts[0])] = (seconds(parts[1]), parts[2])
+            except ValueError:
+                continue
+    return started
+
+
+def agent_state(known, session, jobs, waits, run):
+    """What an agent is doing, as (state, detail). herdr sees only whether the prompt is
+    empty, so an agent that waits for its own build looks idle to it.
+
+    run is the agent's open or handed-off module run, or None."""
+    now = time.time()
+    status = session.get("status")
+    if known == "blocked" or status == "waiting" or session.get("waitingFor"):
+        return "needs you", "a prompt is open"
+    job = f"{age(jobs[0][0])} {jobs[0][1]}" if jobs else ""
+    if known == "working" or status == "busy":
+        return "working", job
+    if status == "shell" or (jobs and not status):
+        # A step waits inside its container, so it is also in jobs.
+        if waits and len(waits) >= len(jobs):
+            return "queued", f"{age(now - min(waits))} {jobs[0][1] if jobs else 'a step'}"
+        return "job running", job or "background command"
+    if run is None:
+        return known, ""
+    since = session.get("statusUpdatedAt")
+    stopped = f"stopped {age(now - since / 1000)} ago".replace("now ago", "just now") \
+        if isinstance(since, (int, float)) else "stopped"
+    return ("review" if run["ready"] else "needs you"), stopped
+
+
+def settle(agents, runs, waits):
+    """Give each agent its state, and let a run wait for you only if its agent has stopped."""
+    by_name = {r["name"]: r for r in runs}
+    for a in agents:
+        r = by_name.get(a["run"])
+        a["state"], a["detail"] = agent_state(
+            a["herdr"], a["session"], a["jobs"],
+            waits.get(a["run"].split("-", 1)[-1], []) if a["run"] else [], r)
+    for r in runs:
+        states = {a["state"] for a in agents if a["run"] == r["name"]}
+        if "needs you" in states:
+            if r["who"] != "you":
+                r["who"], r["step"] = "you", "answer the agent, which has stopped"
+        elif states & ACTIVE:
+            if r["who"] == "you":
+                r["who"], r["step"] = "agent", "still going; latest report: " + r["step"]
+        elif "review" in states and r["who"] != "you":
+            r["who"], r["step"] = "you", "read the hand-off"
+    agents.sort(key=lambda a: (STATE_ORDER.index(a["state"]) if a["state"] in STATE_ORDER
+                               else len(STATE_ORDER), a["pane"]))
+    runs.sort(key=lambda r: (r["who"] != "you", -r["changed"], r["name"]))
+
+
 def read_agents(git, peaks):
     found = herdr("agent", "list")
     if found is None:
         return None
     table, children = processes()
+    started = read_started()
     agents = []
     for a in found.get("agents", []):
         pane = a.get("pane_id", "")
@@ -364,13 +507,15 @@ def read_agents(git, peaks):
         key = a.get("terminal_id") or pane
         if mem >= peaks.get(key, (0, ""))[0]:
             peaks[key] = (mem, top)
+        pids = descendants(shell, children) if shell else []
+        known = clean(a.get("agent_status") or "unknown")
         agents.append({
-            "pane": pane, "cwd": cwd, "state": clean(a.get("agent_status") or "unknown"),
+            "pane": pane, "cwd": cwd, "state": known, "herdr": known, "detail": "",
+            "session": claude_session(pids), "jobs": read_jobs(pids, started),
             "name": clean(a.get("name") or a.get("agent") or "agent"),
             "git": git.info(cwd) if os.path.isdir(cwd) else None,
             "mem": mem, "top": top, "peak": peaks[key]})
-    order = {"blocked": 0, "done": 1, "working": 2, "idle": 3}
-    return sorted(agents, key=lambda a: (order.get(a["state"], 4), a["pane"]))
+    return agents
 
 
 # ---------- runs ----------
@@ -462,6 +607,8 @@ def read_run(name, notes, tree):
     files = glob.glob(os.path.join(glob.escape(notes), "*")) if notes else []
     who, step = next_step(cells, words, rounds)
     return {"name": clean(name), "tree": tree, "cells": cells, "rounds": rounds, "who": who,
+            "ready": bool(notes) and (os.path.isfile(os.path.join(notes, "HANDOFF.md"))
+                                      or cells["s-rev"] in (OK, NOTES)),
             "step": step, "changed": max([mtime(f) for f in files] or [0])}
 
 
@@ -673,7 +820,7 @@ def phone(page, cfg, git, agents, runs, handed):
     known = agents or []
     yours = [r for r in runs if r["who"] == "you"]
     names = {r["name"] for r in yours}
-    stuck = [a for a in known if a["state"] == "blocked" and a["run"] not in names]
+    stuck = [a for a in known if a["state"] == "needs you" and a["run"] not in names]
     page.add(page.icon("board"), ("DUNE board", "1"), f" {time.strftime('%H:%M')} ",
              (f"{len(yours) + len(stuck)} for you", rgb(RED, True)) if yours or stuck
              else ("nothing waiting", rgb(GREEN)))
@@ -689,11 +836,13 @@ def phone(page, cfg, git, agents, runs, handed):
         page.add(("herdr is not answering" if agents is None else "none running", rgb(FAINT)))
     for i, a in enumerate(known, 1):
         page.add(f"{i} " if i < 10 else "  ", page.icon(a["state"], "unknown"),
-                 (fit(a["state"], 8), AGENT_COLOUR.get(a["state"], rgb(MAUVE))),
+                 (fit(a["state"], 11), AGENT_COLOUR.get(a["state"], rgb(MAUVE))),
                  (f"{gb(a['mem']):>5}", rgb(RED, True) if a["mem"] > cfg["warn"] * 2**30 else ""),
                  f" GB, peak {gb(a['peak'][0])}")
         where = a["run"] or a["project"] or os.path.basename(a["cwd"])
         page.add("  ", where.split("-", 1)[-1] if a["run"] else where)
+        if a["detail"]:
+            long(a["detail"], rgb(SOFT))
 
     page.head(page.icon("runs") + "RUNS")
     if not runs:
@@ -730,12 +879,10 @@ def build(cfg, git, peaks, width, colour, tracker=None, wait=False):
         cfg["error"] = tracker.error
     agents = read_agents(git, peaks)
     found = read_runs(cfg, git, tracked)
-    runs = [r for r in found if not r["handed"]]
-    handed = [r for r in found if r["handed"]]
     page = Page(width, colour, cfg["icons"])
     known = agents or []
     name_w = max(14, min(35, width - 69))   # narrow windows: shorter names, all the columns
-    where_w = max(14, min(34, width - 66))
+    where_w = max(14, min(34, width - 69))
 
     def short(name, room):
         return name if len(name) <= room else name.split("-", 1)[-1]
@@ -757,10 +904,13 @@ def build(cfg, git, peaks, width, colour, tracker=None, wait=False):
                   if p["path"] and any(inside(x, p["path"]) for x in paths)]
         a["project"] = max(owners, key=lambda p: len(p["path"]))["name"] if owners else None
 
+    settle(known, found, read_queue(cfg["queue"]))
+    runs = [r for r in found if not r["handed"]]
+    handed = [r for r in found if r["handed"]]
     yours = {r["name"] for r in runs if r["who"] == "you"}
     if width < 70:
         return phone(page, cfg, git, agents, runs, handed), known
-    waiting = len(yours) + sum(a["state"] == "blocked" and a["run"] not in yours for a in known)
+    waiting = len(yours) + sum(a["state"] == "needs you" and a["run"] not in yours for a in known)
     memory = pane_memory()
     clock = time.strftime("%H:%M:%S")
     sky = page.icon("day" if 7 <= time.localtime().tm_hour < 19 else "night")
@@ -818,16 +968,19 @@ def build(cfg, git, peaks, width, colour, tracker=None, wait=False):
                            ("•", SOFT))
         package = a["run"].split("-", 1)[0] if a["run"] else a["project"]
         over = a["peak"][0] > cfg["warn"] * 2**30
+        # A narrow window cuts the end of the row, so there the job comes before the peak.
+        ends = [(fit(f"  peak {gb(a['peak'][0])} {a['peak'][1]}", 22), rgb(RED if over else FAINT)),
+                (f"  {a['detail']}" if a["detail"] else "", rgb(SOFT))]
         rows.append([(f"{i if i < 10 else ' '} ", rgb(FAINT)),
                      page.icon(a["state"], "unknown"),
-                     (f" {mark} {fit(a['state'], 8)}", pill(tone)), "  ",
+                     (f" {mark} {fit(a['state'], 11)}", pill(tone)), "  ",
                      kind(package),
                      (fit(short(where, where_w) if a["run"] else where, where_w), rgb(TEXT, True)),
                      (f" {logo} ", rgb(brand, True)), (fit(a["name"], 8), rgb(SOFT)),
                      *bar(a["mem"], cfg["warn"] * 2**30, 8, RED if over else BLUE),
                      (f" {gb(a['mem'])} GB", rgb(RED, True) if a["mem"] > cfg["warn"] * 2**30
                       else rgb(TEXT)),
-                     (f"  peak {gb(a['peak'][0])} {a['peak'][1]}", rgb(RED if over else FAINT))])
+                     *(ends if width >= 125 else ends[::-1])])
     page.card(page.icon("agents") + "AGENTS", rows, BLUE, "press 1-9 to jump to one" if known else "")
     page.add("")
 

@@ -67,6 +67,29 @@ claude --add-dir /cvmfs --add-dir ../phlex-notes
 The subagents run inside that one Claude session, so herdr shows one agent per module. The
 run's columns show which of them have reported.
 
+## Agent states
+
+herdr calls an agent idle when its prompt is empty, even if it is waiting for its own build. The
+board also reads Claude Code's session files and the running processes, so it can say more:
+
+| State | Meaning |
+|---|---|
+| needs you | a prompt is open, or the agent stopped before the hand-off and nothing is running |
+| review | the hand-off is written (`HANDOFF.md`, or a summary that passed review) and nothing is running |
+| working | the agent or one of its subagents is active |
+| job running | only a background command is running, such as a build; the row names it and its age |
+| queued | that command is waiting for memory (needs `queue`, below) |
+| done / idle | herdr's own words, for agents that are not on a module run and have nothing running |
+
+A run counts as waiting for you only when its agent has stopped, or has gone.
+
+Other agents than Claude Code have no session file. For them the board uses herdr's state and the
+build or `lar` processes it can see.
+
+`queue` in the `[board]` section names a directory for machines that make builds take turns. Each
+waiting step keeps a file there called `wait.<class>.<rank>.<unix time>.<Module>.<number>` and
+deletes it when it starts. Without `queue`, a waiting step shows as "job running".
+
 ## Icons
 
 `icons` in the `[board]` section of `projects.ini` sets how much decoration the board uses:

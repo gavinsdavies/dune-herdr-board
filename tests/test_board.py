@@ -138,6 +138,84 @@ class Tracked(unittest.TestCase):
             self.assertIn("1 waiting for you", page)
 
 
+class States(unittest.TestCase):
+    """What the board says about an agent, for each thing herdr and Claude can report."""
+    job = [(600, "compare before after")]
+
+    def state(self, known, status=None, jobs=(), waits=(), run="open", **session):
+        run = None if run is None else {"ready": run == "ready"}
+        if status:
+            session["status"] = status
+        return board.agent_state(known, session, list(jobs), list(waits), run)[0]
+
+    def test_waiting_for_its_own_job_is_not_idle(self):
+        for known in ("idle", "done"):
+            self.assertEqual(self.state(known, "shell", self.job), "job running")
+            self.assertEqual(self.state(known, "shell"), "job running")
+            self.assertEqual(self.state(known, None, self.job), "job running")
+        self.assertIn("10m compare before after",
+                      board.agent_state("idle", {"status": "shell"}, self.job, [], None))
+
+    def test_job_that_waits_for_memory(self):
+        self.assertEqual(self.state("idle", "shell", self.job, [time.time()]), "queued")
+        self.assertEqual(self.state("idle", "shell", self.job * 2, [time.time()]), "job running")
+
+    def test_stopped_run_needs_you_or_is_ready(self):
+        for known in ("idle", "done"):
+            self.assertEqual(self.state(known, "idle"), "needs you")
+            self.assertEqual(self.state(known, "idle", run="ready"), "review")
+            self.assertEqual(self.state(known, "idle", run=None), known)
+
+    def test_open_prompt_wins_and_active_agents_work(self):
+        self.assertEqual(self.state("blocked", "busy", self.job), "needs you")
+        self.assertEqual(self.state("idle", "waiting"), "needs you")
+        self.assertEqual(self.state("working", "busy", self.job, run="ready"), "working")
+        self.assertEqual(self.state("working"), "working")
+
+    def settled(self, who, status, ready=False):
+        run = {"name": "larsim-X", "who": who, "step": "s", "ready": ready, "changed": 1}
+        agent = {"run": "larsim-X", "herdr": "idle", "session": {"status": status}, "jobs": [],
+                 "pane": "p"}
+        board.settle([agent], [run], {})
+        return run["who"], run["step"]
+
+    def test_run_waits_for_you_only_when_its_agent_has_stopped(self):
+        self.assertEqual(self.settled("you", "shell"), ("agent", "still going; latest report: s"))
+        self.assertEqual(self.settled("you", "idle"), ("you", "s"))
+        self.assertEqual(self.settled("agent", "idle")[0], "you")
+        self.assertEqual(self.settled("agent", "idle", True), ("you", "read the hand-off"))
+        self.assertEqual(self.settled("agent", "busy"), ("agent", "s"))
+
+    def test_jobs_are_read_from_the_command_lines(self):
+        kit = "bash /k/scripts/build_and_compare.sh"
+        started = {1: (900, "claude run /k/scripts/build_and_compare.sh all"),
+                   2: (800, f"/usr/bin/zsh -c source x && {kit} -C /a/X all"),
+                   3: (800, f"{kit} -C /a/X all"),
+                   4: (60, f"{kit} --in-container -C /a/X compare before after one two"),
+                   5: (5, "/gcc/bin/cc1plus -quiet x.cc")}
+        self.assertEqual(board.read_jobs([1, 2, 3, 4, 5], started), [(60, "compare before after")])
+        self.assertEqual(board.read_jobs([1, 2, 3], started), [(800, "all")])
+        self.assertEqual(board.read_jobs([1, 5], started), [(5, "compiling")])
+        self.assertEqual(board.read_jobs([1], started), [])
+
+    def test_elapsed_time(self):
+        for text, number in (("05", 5), ("01:05", 65), ("01:00:05", 3605), ("2-01:00:00", 176400)):
+            self.assertEqual(board.seconds(text), number)
+
+    def test_queue_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("wait.build.0.1700000000.CVNMapper.123", "wait.odd", "budget"):
+                open(os.path.join(d, name), "w").close()
+            self.assertEqual(board.read_queue(d), {"CVNMapper": [1700000000]})
+        self.assertEqual(board.read_queue(None), {})
+
+    def test_every_state_has_a_mark_and_an_icon(self):
+        for state in board.STATE_ORDER:
+            self.assertIn(state, board.AGENT_PILL)
+            self.assertIn(state, board.EMOJI)
+            self.assertLessEqual(len(state), 11)
+
+
 class Plugin(unittest.TestCase):
     def test_first_start_with_an_empty_home(self):
         with tempfile.TemporaryDirectory() as home:
